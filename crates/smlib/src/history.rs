@@ -1,4 +1,4 @@
-//! Face and edge history out of SMLib operations, in [`solidcraft_geom::brep::history`]'s terms.
+//! Face and edge history out of SMLib operations, in [`solidcore_record::brep::history`]'s terms.
 //!
 //! SMLib carries identity through its own edits: every split, merge, copy and coincidence an
 //! operation makes passes the attributes of what it changes on to what it makes. So each operand
@@ -12,7 +12,7 @@
 
 use std::collections::BTreeSet;
 
-use solidcraft_geom::brep::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, Failed, History, Side};
+use solidcore_record::brep::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, Failed, History, Side};
 
 use crate::{Brep, Result, core};
 
@@ -68,7 +68,9 @@ impl Brep {
     /// SMLib's order, which the copy keeps). Run an operation on tagged copies, then read its
     /// result's [`Brep::history`].
     pub fn tagged(&self, operand: usize) -> Result<Brep> {
-        core::history::tag(self.core(), operand).map(Brep::made_core)
+        let r = core::history::tag(self.core(), operand).map(Brep::made_core);
+        crate::trace::made("tagged", &[self], &r, || serde_json::json!({"operand": operand}));
+        r
     }
 
     /// The history of this body, made by an operation from tagged operands: each face's and
@@ -176,11 +178,21 @@ impl Raw {
 /// no picked edge is such, every taken-up edge that is. A chamfer running up past the end of the
 /// face beside it takes up that face's side edge and lies between its faces too: it is made from
 /// the picked edge alone. A corner patch between several blends matches none of them and stays
-/// without origin.
+/// without origin. A face a blend took away whole lies under the blend face holding one of its edges.
 pub fn blends(h: &mut History, operand: &[EdgeProv], picked: &[usize], taken_up: &[usize]) {
+    let kept: BTreeSet<FaceOrigin> = h.faces.iter().flat_map(|f| f.origins.iter().copied()).collect();
     let mut next_to: Vec<BTreeSet<FaceOrigin>> = vec![BTreeSet::new(); h.faces.len()];
     for e in &h.edges {
+        let gone = e.origins.iter().filter_map(|o| match o {
+            EdgeOrigin::Edge { operand: 0, edge } => operand.get(*edge),
+            _ => None,
+        });
+        let gone: Vec<FaceOrigin> =
+            gone.flat_map(|p| p.faces.iter().map(|&face| FaceOrigin::Face { operand: 0, face })).filter(|o| !kept.contains(o)).collect();
         for f in &e.faces {
+            if let Some(set) = next_to.get_mut(*f) {
+                set.extend(gone.iter().copied());
+            }
             for g in &e.faces {
                 if let (Some(set), Some(p)) = (next_to.get_mut(*f), h.faces.get(*g))
                     && f != g

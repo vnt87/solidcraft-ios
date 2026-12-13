@@ -6,33 +6,24 @@
 //! With `cap`, the profile's loops close the ends and the result must be a closed manifold solid
 //! ([`Error::NotSolid`] otherwise); without, it is the swept sheet.
 
+use serde_json::json;
+
+use crate::trace;
 use crate::{Brep, Result, core};
 
-/// A 3D curve of a profile, path or section.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Curve {
-    Line {
-        start: [f64; 3],
-        end: [f64; 3],
-    },
-    /// Counter-clockwise about the unit `axis` from angle `start` to `end` (radians,
-    /// 0 < end - start <= 2 pi), angle 0 along the unit `reference` (square to `axis`).
-    Arc {
-        center: [f64; 3],
-        axis: [f64; 3],
-        reference: [f64; 3],
-        radius: f64,
-        start: f64,
-        end: f64,
-    },
-    /// Control points (x, y, z, weight > 0) and the clamped knot vector (points + degree + 1
-    /// knots).
-    Nurbs {
-        degree: usize,
-        points: Vec<[f64; 4]>,
-        knots: Vec<f64>,
-    },
+/// Screw-sweep topology and its approximation tolerance.
+#[derive(Clone, Copy, Debug)]
+pub struct ScrewSweepOptions<'a> {
+    /// Optional radial law as `(turn, offset)` pairs.
+    pub law: Option<&'a [(f64, f64)]>,
+    /// Join spline walls across cylinder seams; false retains the historical faces.
+    pub join_spline_walls: bool,
+    /// Maximum wall approximation error, mm.
+    pub tolerance: f64,
 }
+
+/// A 3D curve of a profile, path or section.
+pub use solidcore_ops::sweep::Curve;
 
 /// How a drafted [`Brep::extrude`] closes the gap its offset opens at a sharp corner of the
 /// profile. Where the offsets overlap instead, all three trim them where they cross.
@@ -105,7 +96,9 @@ impl Brep {
     /// A sheet of planar faces bounded by `loops`: closed loops of curves in one plane, in any
     /// order, nested as outer loops, their holes and islands in the holes.
     pub fn planar_faces(loops: &[Curve]) -> Result<Brep> {
-        core::sweep::planar_faces(loops).map(Brep::made_core)
+        let r = core::sweep::planar_faces(loops).map(Brep::made_core);
+        trace::made("planar_faces", &[], &r, || json!({"loops": trace::curves(loops)}));
+        r
     }
 
     /// The planar `profile` extruded `distance` along the unit `direction` (square to its plane).
@@ -116,20 +109,75 @@ impl Brep {
     /// [`DraftCorner::Curvature`], a curve of a profile with a sharp corner is neither a line nor
     /// an arc).
     pub fn extrude(profile: &[Curve], direction: [f64; 3], distance: f64, draft: f64, corner: DraftCorner, cap: bool) -> Result<Brep> {
-        core::sweep::extrude(profile, direction, distance, draft, corner, cap).map(Brep::made_core)
+        let r = core::sweep::extrude(profile, direction, distance, draft, corner, cap).map(Brep::made_core);
+        trace::made("extrude", &[], &r, || {
+            let corner = match corner {
+                DraftCorner::Curvature => "curvature",
+                DraftCorner::Tangent => "tangent",
+                DraftCorner::Round => "round",
+            };
+            json!({"profile": trace::curves(profile), "direction": direction, "distance": distance, "draft": draft, "corner": corner, "cap": cap})
+        });
+        r
     }
 
     /// The planar `profile` turned `angle` radians (0 < angle <= 2 pi) right-handed about the
     /// axis through `origin` along `direction`, in the profile's plane (touching it at most).
     pub fn revolve(profile: &[Curve], origin: [f64; 3], direction: [f64; 3], angle: f64, cap: bool) -> Result<Brep> {
-        core::sweep::revolve(profile, origin, direction, angle, cap).map(Brep::made_core)
+        Self::revolve_profile(profile, origin, direction, angle, cap, false)
+    }
+
+    /// Like [`Self::revolve`], with contiguous pieces of the same circle certified and joined
+    /// before turning the profile.
+    pub fn revolve_joining_arcs(profile: &[Curve], origin: [f64; 3], direction: [f64; 3], angle: f64, cap: bool) -> Result<Brep> {
+        Self::revolve_profile(profile, origin, direction, angle, cap, true)
+    }
+
+    fn revolve_profile(profile: &[Curve], origin: [f64; 3], direction: [f64; 3], angle: f64, cap: bool, join_arcs: bool) -> Result<Brep> {
+        let revolve = |curves: &[Curve]| core::sweep::revolve(curves, origin, direction, angle, cap);
+        let (result, joined) = if join_arcs {
+            let join = || solidcore_ops::sweep::join_profile_arcs(profile);
+            let joined = match crate::stop::token() {
+                Some(stop) => solidcore_ops::cancel::within(&stop, join),
+                None => join(),
+            };
+            match joined {
+                Ok(curves) => (revolve(&curves), Some(curves)),
+                Err(e) => (
+                    Err(match e {
+                        solidcore_ops::Error::Argument => crate::Error::Argument,
+                        solidcore_ops::Error::Cancelled => crate::Error::Cancelled("smlib_revolve"),
+                        e => crate::Error::Refused(e),
+                    }),
+                    None,
+                ),
+            }
+        } else {
+            (revolve(profile), None)
+        };
+        let r = result.map(Brep::made_core);
+        // Replay the profile actually sent to the sweep, without needing the join recipe.
+        trace::made(
+            "revolve",
+            &[],
+            &r,
+            || json!({"profile": trace::curves(joined.as_deref().unwrap_or(profile)), "origin": origin, "direction": direction, "angle": angle, "cap": cap}),
+        );
+        r
     }
 
     /// `profile` swept along `path` (end-to-end curves), carried with the path's start: the
     /// profile keeps its place relative to it. The walls are B-spline approximations, one per
     /// stretch of profile between tangent breaks.
     pub fn sweep(profile: &[Curve], path: &[Curve], frame: SweepFrame, cap: bool) -> Result<Brep> {
-        core::sweep::sweep_placed(profile, path, frame, cap).map(|(b, _)| Brep::made_core(b))
+        let r = core::sweep::sweep_placed(profile, path, frame, cap).map(|(b, _)| Brep::made_core(b));
+        trace::made(
+            "sweep",
+            &[],
+            &r,
+            || json!({"profile": trace::curves(profile), "path": trace::curves(path), "frame": frame_word(frame), "cap": cap}),
+        );
+        r
     }
 
     /// [`Brep::sweep`], with where the sweep placed the profile: the rigid motions carrying the
@@ -138,7 +186,15 @@ impl Brep {
     /// out from point to point along the path); a sweep that carries on from where this one left
     /// the profile starts from the last.
     pub fn sweep_placed(profile: &[Curve], path: &[Curve], frame: SweepFrame, cap: bool) -> Result<(Brep, [Affine; 3])> {
-        core::sweep::sweep_placed(profile, path, frame, cap).map(|(b, m)| (Brep::made_core(b), m))
+        let r = core::sweep::sweep_placed(profile, path, frame, cap).map(|(b, m)| (Brep::made_core(b), m));
+        trace::call(
+            "sweep",
+            &[],
+            &r,
+            |(b, _)| vec![b.id],
+            || json!({"profile": trace::curves(profile), "path": trace::curves(path), "frame": frame_word(frame), "cap": cap}),
+        );
+        r
     }
 
     /// The `curves` projected along `direction` (pointing from them toward the face) onto the
@@ -173,27 +229,100 @@ impl Brep {
     /// A loft (skin) through `sections` (at least two closed loops), `degree` (1 ruled, 2 or 3)
     /// across them.
     pub fn loft(sections: &[Vec<Curve>], degree: u32, cap: bool) -> Result<Brep> {
-        core::sweep::loft(sections, degree, cap).map(Brep::made_core)
+        let r = core::sweep::loft(sections, degree, cap).map(Brep::made_core);
+        trace::made(
+            "loft",
+            &[],
+            &r,
+            || json!({"sections": sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>(), "degree": degree, "cap": cap}),
+        );
+        r
     }
 
     /// The planar `profile` placed by each of `stations` in turn (2…[`MAX_STATIONS`], each
     /// section exactly the profile's image), its walls skinned through the sections, cubic
     /// across them: one wall per profile curve. `ends` says how the ends close.
     pub fn sweep_stations(profile: &[Curve], stations: &[Affine], ends: Ends) -> Result<Brep> {
-        core::sweep::sweep_stations(profile, stations, ends).map(Brep::made_core)
+        let r = core::sweep::sweep_stations(profile, stations, ends).map(Brep::made_core);
+        trace::made("sweep_stations", &[], &r, || {
+            let ends = match ends {
+                Ends::Open => "open",
+                Ends::Capped => "capped",
+                Ends::Joined => "joined",
+            };
+            json!({"profile": trace::curves(profile), "stations": stations.iter().map(trace::affine).collect::<Vec<_>>(), "ends": ends})
+        });
+        r
     }
 
     /// A loft from the planar `section` (one closed loop of lines, in order) to the point `apex`
     /// off its plane: a pyramid, its base the section and a triangle on each line.
     pub fn loft_to_point(section: &[Curve], apex: [f64; 3]) -> Result<Brep> {
-        core::sweep::loft_to_point(section, apex).map(Brep::made_core)
+        let r = core::sweep::loft_to_point(section, apex).map(Brep::made_core);
+        trace::made("loft_to_point", &[], &r, || json!({"section": trace::curves(section), "apex": apex}));
+        r
+    }
+
+    /// A loft from the planar `section` (one closed loop of curves, in order) to the point `apex`
+    /// off its plane with a tangent tip: a dome, its base the section and one curved wall on each
+    /// curve, reaching the apex tangent to the plane through it parallel to the section's.
+    pub fn loft_to_point_tangent(section: &[Curve], apex: [f64; 3]) -> Result<Brep> {
+        let r = core::sweep::loft_to_point_tangent(section, apex).map(Brep::made_core);
+        trace::made("loft_to_point_tangent", &[], &r, || json!({"section": trace::curves(section), "apex": apex}));
+        r
+    }
+
+    /// A loft from the planar first of `sections` through the rest (stations, each a NURBS curve
+    /// per curve of the first, a column's curves of one degree and knots) to the point `apex` off
+    /// the first's plane: the base the first section, and on each of its curves one wall skinned
+    /// through its column to the apex, at `params` (where each section lies along the loft, then
+    /// the apex: increasing from 0 to 1). A loft to a point following guide rails.
+    pub fn loft_to_point_through(sections: &[Vec<Curve>], apex: [f64; 3], params: &[f64]) -> Result<Brep> {
+        let r = core::sweep::loft_to_point_through(sections, apex, params).map(Brep::made_core);
+        trace::made(
+            "loft_to_point_through",
+            &[],
+            &r,
+            || json!({"sections": sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>(), "apex": apex, "params": params}),
+        );
+        r
     }
 
     /// `profile` carried by a screw motion about the axis through `origin` along `direction`:
     /// `turns` right-handed turns about it, rising `pitch` (signed) per turn, capped at both ends,
     /// its walls within about `tolerance` of the true screw surfaces.
     pub fn screw_sweep(profile: &[Curve], origin: [f64; 3], direction: [f64; 3], pitch: f64, turns: f64, tolerance: f64) -> Result<Brep> {
-        core::sweep::screw_sweep(profile, origin, direction, pitch, turns, None, tolerance).map(Brep::made_core)
+        Self::screw_sweep_faces(profile, origin, direction, pitch, turns, tolerance).map(|(brep, _)| brep)
+    }
+
+    /// [`screw_sweep`](Self::screw_sweep) with the profile curve each face of the result comes
+    /// from: entry `i` is the index into `profile` of the curve that face `i` is a wall of, and
+    /// `None` for a cap.
+    pub fn screw_sweep_faces(
+        profile: &[Curve],
+        origin: [f64; 3],
+        direction: [f64; 3],
+        pitch: f64,
+        turns: f64,
+        tolerance: f64,
+    ) -> Result<(Brep, Vec<Option<usize>>)> {
+        let r = core::sweep::screw_sweep_faces(profile, origin, direction, pitch, turns, None, tolerance, false)
+            .map(|(body, faces)| (Brep::made_core(body), faces));
+        trace::call(
+            "screw_sweep",
+            &[],
+            &r,
+            |(brep, _)| vec![brep.id],
+            || json!({"profile": trace::curves(profile), "origin": origin, "direction": direction, "pitch": pitch, "turns": turns, "tolerance": tolerance}),
+        );
+        r
+    }
+
+    /// Whether `profile` lies in one half-plane through the axis (through `origin` along
+    /// `direction`): the test [`screw_sweep`](Self::screw_sweep) makes of its section, so a caller
+    /// judging a section judges it as the sweep does.
+    pub fn screw_section_holds_axis(profile: &[Curve], origin: [f64; 3], direction: [f64; 3]) -> Result<bool> {
+        core::sweep::screw_section_holds_axis(profile, origin, direction)
     }
 
     /// [`screw_sweep`](Self::screw_sweep) with the profile moved off the axis as it turns: at turn
@@ -211,7 +340,42 @@ impl Brep {
         law: &[(f64, f64)],
         tolerance: f64,
     ) -> Result<Brep> {
-        core::sweep::screw_sweep(profile, origin, direction, pitch, turns, Some(law), tolerance).map(Brep::made_core)
+        let r = core::sweep::screw_sweep(profile, origin, direction, pitch, turns, Some(law), tolerance, false).map(Brep::made_core);
+        trace::made("screw_sweep", &[], &r, || {
+            json!({"profile": trace::curves(profile), "origin": origin, "direction": direction, "pitch": pitch, "turns": turns,
+                "law": law, "tolerance": tolerance})
+        });
+        r
+    }
+
+    /// A screw sweep with explicit face layout. The historical entry points retain
+    /// half-turn faces; new thread features request continuous spline walls here.
+    pub fn screw_sweep_with_options(
+        profile: &[Curve],
+        origin: [f64; 3],
+        direction: [f64; 3],
+        pitch: f64,
+        turns: f64,
+        options: ScrewSweepOptions<'_>,
+    ) -> Result<Brep> {
+        let r = core::sweep::screw_sweep(profile, origin, direction, pitch, turns, options.law, options.tolerance, options.join_spline_walls)
+            .map(Brep::made_core);
+        trace::made("screw_sweep", &[], &r, || {
+            json!({
+                "profile": trace::curves(profile), "origin": origin, "direction": direction,
+                "pitch": pitch, "turns": turns, "law": options.law,
+                "tolerance": options.tolerance, "join_spline_walls": options.join_spline_walls,
+            })
+        });
+        r
+    }
+}
+
+/// A sweep frame's name in a trace.
+fn frame_word(f: SweepFrame) -> &'static str {
+    match f {
+        SweepFrame::Follow => "follow",
+        SweepFrame::Translate => "translate",
     }
 }
 
